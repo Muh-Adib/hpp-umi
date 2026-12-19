@@ -1,0 +1,297 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// DOMAIN MODEL TOKO ROTI (versi solid)
+// Prinsip:
+// 1. Stok HANYA berubah lewat MutasiStok (ledger). Tidak ada edit stok langsung.
+// 2. Belanja = sumber MASUK stok + memperbarui hargaPerDasar (harga beli terbaru).
+// 3. Produksi = sumber KELUAR bahan (ikut resep). Hasil jadi diinput manual.
+// 4. Buat Premix = KELUAR bahan baku + MASUK premix (premix = gabungan bahan baku).
+// 5. HPP selalu dihitung: bahan + gas + listrik + tenaga (tarif dari data nyata, dapat diaudit).
+// 6. Tagihan = derivasi Pembayaran (BELUM/SEBAGIAN/LUNAS). DP = pembayaran pertama.
+// 7. Alat bukan habis pakai: hanya kondisi & harga beli, tidak masuk ledger.
+// 8. Pengeluaran (gas/listrik/tenaga/operasional) terpisah dari Belanja (beli bahan).
+// ============================================================
+
+// Bahan baku & premix (satu tabel). Premix punya komposisi PremixItem.
+model Bahan {
+  id            String   @id @default(cuid())
+  nama          String   @unique
+  tipe          String   @default("BAHAN") // BAHAN | PREMIX
+  satuanDasar   String   @default("GR") // GR | ML | PCS
+  stokDasar     Float    @default(0) // stok sekarang, dalam satuan dasar
+  stokMinimal   Float    @default(0) // ambang peringatan (satuan dasar)
+  hargaPerDasar Float    @default(0) // harga per satuan dasar, dari belanja terakhir / biaya premix terakhir
+  hasilPerBatch Float    @default(0) // (khusus PREMIX) hasil per 1 batch komposisi, satuan dasar
+  aktif         Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  mutasi       MutasiStok[]
+  konversi     SatuanKonversi[]
+  premixItems  PremixItem[] @relation("PremixSebagaiHasil")
+  sebagaiBahan PremixItem[] @relation("PremixSebagaiKomponen")
+  resepItems   ResepItem[]
+  belanjaItems BelanjaItem[]
+}
+
+// Konversi satuan belanja per bahan: 1 satuan = faktor x satuanDasar.
+// Contoh: Terigu satuanDasar GR, satuan PACK faktor 500 -> 1 pack = 500 gr.
+model SatuanKonversi {
+  id      String @id @default(cuid())
+  bahanId String
+  satuan  String // KG, L, PACK, TRUS, dll
+  faktor  Float
+
+  bahan Bahan @relation(fields: [bahanId], references: [id], onDelete: Cascade)
+
+  @@unique([bahanId, satuan])
+}
+
+// Ledger pergerakan stok. Satu-satunya pintu perubahan stok.
+model MutasiStok {
+  id          String   @id @default(cuid())
+  bahanId     String
+  tipe        String // MASUK | KELUAR | KOREKSI
+  qty         Float // satuan dasar; MASUK/KELUAR positif, KOREKSI = delta (bisa negatif)
+  stokSebelum Float    @default(0)
+  stokSesudah Float    @default(0)
+  keterangan  String   @default("")
+  refType     String? // BELANJA | PRODUKSI | PREMIX | KOREKSI
+  refId       String?
+  createdAt   DateTime @default(now())
+
+  bahan Bahan @relation(fields: [bahanId], references: [id], onDelete: Cascade)
+
+  @@index([bahanId, createdAt])
+}
+
+// Komposisi premix: gabungan bahan baku untuk 1 batch premix.
+model PremixItem {
+  id       String @id @default(cuid())
+  premixId String
+  bahanId  String
+  qtyDasar Float // per 1 batch, satuan dasar bahan komponen
+
+  premix Bahan @relation("PremixSebagaiHasil", fields: [premixId], references: [id], onDelete: Cascade)
+  bahan  Bahan @relation("PremixSebagaiKomponen", fields: [bahanId], references: [id], onDelete: Cascade)
+}
+
+// Produk jualan (roti/kue). Punya satu resep.
+model Produk {
+  id         String   @id @default(cuid())
+  nama       String
+  deskripsi  String?
+  hargaJual  Float    @default(0)
+  satuanJual String   @default("PCS") // PCS | BOX | LOAF | TRAY
+  fotoUrl    String?
+  aktif      Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  resep        Resep?
+  produksi     Produksi[]
+  pesananItems PesananItem[]
+}
+
+// Resep: komposisi bahan (per 1 batch) + langkah-langkah pembuatan.
+model Resep {
+  id           String  @id @default(cuid())
+  produkId     String  @unique
+  porsiStandar Float   @default(10) // estimasi hasil per 1 batch (untuk estimasi HPP)
+  catatan      String?
+
+  produk Produk      @relation(fields: [produkId], references: [id], onDelete: Cascade)
+  items  ResepItem[]
+  steps  ResepStep[]
+}
+
+model ResepItem {
+  id       String  @id @default(cuid())
+  resepId  String
+  bahanId  String // bisa bahan biasa ATAU premix
+  qtyDasar Float // per 1 batch, satuan dasar bahan
+  catatan  String?
+
+  resep Resep  @relation(fields: [resepId], references: [id], onDelete: Cascade)
+  bahan Bahan  @relation(fields: [bahanId], references: [id], onDelete: Cascade)
+}
+
+// Langkah-langkah, contoh: "Campur bahan di mixer 15 menit", "Panggang di oven 180C selama 25 menit".
+// menit + mesin + suhu dipakai menghitung biaya gas (oven) & listrik (mesin).
+model ResepStep {
+  id        String  @id @default(cuid())
+  resepId   String
+  urutan    Int
+  judul     String
+  deskripsi String?
+  menit     Float   @default(0)
+  mesin     String  @default("") // OVEN | MIXER | "" (kerja manual)
+  suhu      Float? // hanya untuk OVEN
+
+  resep Resep @relation(fields: [resepId], references: [id], onDelete: Cascade)
+
+  @@index([resepId, urutan])
+}
+
+// Pesanan pelanggan (dari landing page atau dicatat admin).
+// Status: MASUK -> DITERIMA -> DIPRODUKSI -> SIAP -> SELESAI. MASUK/DITERIMA boleh BATAL.
+model Pesanan {
+  id           String    @id @default(cuid())
+  kode         String    @unique
+  namaPemesan  String
+  telepon      String?
+  alamat       String?
+  catatan      String?
+  status       String    @default("MASUK")
+  sumber       String    @default("ADMIN") // ADMIN | LANDING
+  tanggalKirim DateTime?
+  total        Float     @default(0)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  items    PesananItem[]
+  tagihan  Tagihan?
+  produksi Produksi[]
+}
+
+model PesananItem {
+  id            String  @id @default(cuid())
+  pesananId     String
+  produkId      String
+  namaProduk    String // snapshot
+  hargaSnapshot Float // harga saat pesanan dibuat
+  qty           Int
+  catatan       String?
+
+  pesanan Pesanan @relation(fields: [pesananId], references: [id], onDelete: Cascade)
+  produk  Produk  @relation(fields: [produkId], references: [id])
+}
+
+// Tagihan lahir bersama pesanan; status dihitung dari Pembayaran (cache).
+model Tagihan {
+  id         String    @id @default(cuid())
+  pesananId  String    @unique
+  jumlah     Float
+  status     String    @default("BELUM") // BELUM | SEBAGIAN | LUNAS
+  jatuhTempo DateTime?
+  createdAt  DateTime @default(now())
+
+  pesanan    Pesanan      @relation(fields: [pesananId], references: [id], onDelete: Cascade)
+  pembayaran Pembayaran[]
+}
+
+// Pembayaran tunai/transfer/qris. DP otomatis = pembayaran pertama sebelum lunas.
+model Pembayaran {
+  id        String   @id @default(cuid())
+  tagihanId String
+  jumlah    Float
+  metode    String   @default("TUNAI") // TUNAI | TRANSFER | QRIS
+  catatan   String?
+  tanggal   DateTime @default(now())
+
+  tagihan Tagihan @relation(fields: [tagihanId], references: [id], onDelete: Cascade)
+}
+
+// Produksi produk jadi. Bahan berkurang via ledger (KELUAR ikut resep x jumlah batch).
+// jumlahHasil = INPUT MANUAL karena hasil sering berubah-ubah -> dipakai hitung HPP per unit.
+model Produksi {
+  id            String   @id @default(cuid())
+  produkId      String
+  pesananId     String?
+  jumlahRencana Float    @default(1) // jumlah batch resep
+  jumlahHasil   Float    @default(0) // input manual hasil jadi
+  catatanHasil  String?
+  status        String   @default("SELESAI")
+  // Beban utilitas (snapshot saat produksi, dapat diaudit lewat TarifOverhead)
+  ovenMenit    Float @default(0)
+  suhuRata     Float @default(0)
+  menitOven180 Float @default(0) // beban termal = ovenMenit x suhuRata / 180
+  mesinMenit   Float @default(0) // oven + mixer
+  biayaBahan   Float @default(0)
+  biayaGas     Float @default(0)
+  biayaListrik Float @default(0)
+  biayaTenaga  Float @default(0)
+  hppTotal     Float @default(0)
+  hppPerUnit   Float @default(0)
+  createdAt    DateTime @default(now())
+
+  produk  Produk   @relation(fields: [produkId], references: [id])
+  pesanan Pesanan? @relation(fields: [pesananId], references: [id])
+}
+
+// Belanja bahan (uang keluar untuk BELI BAHAN). Tiap item = MutasiStok MASUK.
+model Belanja {
+  id        String   @id @default(cuid())
+  tanggal   DateTime @default(now())
+  supplier  String?
+  sumber    String   @default("MANUAL") // MANUAL | SCAN
+  notaUrl   String?
+  total     Float    @default(0)
+  catatan   String?
+  createdAt DateTime @default(now())
+
+  items BelanjaItem[]
+}
+
+model BelanjaItem {
+  id            String  @id @default(cuid())
+  belanjaId     String
+  bahanId       String
+  namaBahan     String // snapshot nama saat beli
+  qtyBeli       Float
+  satuanBeli    String // KG, PACK, TRUS, L, PCS, ...
+  faktor        Float // snapshot: 1 satuanBeli = faktor x satuanDasar
+  qtyDasar      Float // qtyBeli x faktor
+  hargaTotal    Float // harga untuk baris ini
+  hargaPerDasar Float // hargaTotal / qtyDasar
+
+  belanja Belanja @relation(fields: [belanjaId], references: [id], onDelete: Cascade)
+  bahan   Bahan   @relation(fields: [bahanId], references: [id])
+}
+
+// Pengeluaran usaha: GAS, LISTRIK, TENAGA, OPERASIONAL. Bukan belanja bahan (tidak dobel hitung).
+// GAS/LISTRIK/TENAGA dipakai menghitung tarif overhead yang bisa diaudit.
+model Pengeluaran {
+  id         String   @id @default(cuid())
+  tanggal    DateTime @default(now())
+  kategori   String   @default("OPERASIONAL") // OPERASIONAL | GAS | LISTRIK | TENAGA
+  keterangan String
+  jumlah     Float
+  createdAt  DateTime @default(now())
+}
+
+// Tarif overhead final hasil tutup periode. Audit: tarif = totalBiaya / totalBeban.
+// GAS: beban = menitOven180. LISTRIK: beban = mesinMenit. TENAGA: beban = jumlah batch.
+model TarifOverhead {
+  id             String    @id @default(cuid())
+  jenis          String // GAS | LISTRIK | TENAGA
+  tarif          Float
+  satuanBeban    String // MENIT_OVEN_180 | MENIT_MESIN | BATCH
+  periodeMulai   DateTime
+  periodeSelesai DateTime?
+  totalBiaya     Float     @default(0)
+  totalBeban     Float     @default(0)
+  jumlahProduksi Int       @default(0)
+  aktif          Boolean   @default(true)
+  createdAt      DateTime  @default(now())
+}
+
+// Inventaris alat: bukan habis pakai, tidak masuk ledger stok.
+model Alat {
+  id          String    @id @default(cuid())
+  nama        String
+  jumlah      Int       @default(1)
+  kondisi     String    @default("BAIK") // BAIK | PERBAIKAN | RUSAK
+  hargaBeli   Float?
+  tanggalBeli DateTime?
+  catatan     String?
+  createdAt   DateTime  @default(now())
+}
